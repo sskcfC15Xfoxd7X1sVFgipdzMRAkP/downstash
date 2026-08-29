@@ -36,7 +36,8 @@
     "hono"
   ],
   "dependencies": {
-    "hono": "^4.6.14"
+    "hono": "^4.6.14",
+    "wasmoon": "^1.16.0"
   },
   "devDependencies": {
     "@biomejs/biome": "^1.9.4",

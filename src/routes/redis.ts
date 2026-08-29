@@ -1,8 +1,9 @@
 import { Hono } from "hono";
 import type { Context } from "hono";
-import { executeCommand } from "../redis/commands.ts";
-import type { RedisStore } from "../redis/store.ts";
 import type { Logger } from "../logger.ts";
+import { executeCommand } from "../redis/commands.ts";
+import { initLuaSandbox } from "../redis/lua.ts";
+import type { RedisStore } from "../redis/store.ts";
 
 export interface RedisDeps {
   store: RedisStore;
@@ -26,6 +27,29 @@ function getEncoding(c: Context): Encoding {
   return enc?.toLowerCase() === "base64" ? "base64" : null;
 }
 
+const SCRIPTING_COMMANDS = new Set(["EVAL", "EVALSHA", "SCRIPT"]);
+
+/**
+ * Boots the Lua engine before dispatch when a request needs it. Starting the
+ * WebAssembly runtime is asynchronous, while executeCommand is not, so the wait
+ * happens here — and only for requests that actually script, so everything else
+ * pays nothing.
+ */
+async function ensureScripting(commands: string[][], logger: Logger): Promise<void> {
+  const needed = commands.some(
+    (args) => args.length > 0 && SCRIPTING_COMMANDS.has(args[0]!.toUpperCase()),
+  );
+  if (!needed) return;
+  try {
+    await initLuaSandbox();
+  } catch (error) {
+    // Deliberately not rethrown: an unusable engine would otherwise become a 500
+    // and take down every other command in a pipeline with it. Dispatch continues,
+    // and runScript reports a per-command error for the scripting commands alone.
+    logger.error("lua scripting engine failed to start", { error: String(error) });
+  }
+}
+
 export function redisRoute({ store, logger, redisToken }: RedisDeps): Hono {
   const app = new Hono();
 
@@ -45,6 +69,7 @@ export function redisRoute({ store, logger, redisToken }: RedisDeps): Hono {
 
     const strArgs = args.map(String);
     const encoding = getEncoding(c);
+    await ensureScripting([strArgs], logger);
     const result = executeCommand(store, strArgs, encoding);
 
     logger.debug("redis command", { cmd: strArgs[0], args: strArgs.length - 1 });
@@ -66,6 +91,10 @@ export function redisRoute({ store, logger, redisToken }: RedisDeps): Hono {
     }
 
     const encoding = getEncoding(c);
+    await ensureScripting(
+      commands.filter(Array.isArray).map((cmd) => cmd.map(String)),
+      logger,
+    );
     const results = commands.map((cmd) => {
       if (!Array.isArray(cmd) || cmd.length === 0) {
         return { error: "ERR each pipeline command must be a non-empty array" };
@@ -92,6 +121,10 @@ export function redisRoute({ store, logger, redisToken }: RedisDeps): Hono {
     }
 
     const encoding = getEncoding(c);
+    await ensureScripting(
+      commands.filter(Array.isArray).map((cmd) => cmd.map(String)),
+      logger,
+    );
     const results = [];
     for (const cmd of commands) {
       if (!Array.isArray(cmd) || cmd.length === 0) {
@@ -108,7 +141,7 @@ export function redisRoute({ store, logger, redisToken }: RedisDeps): Hono {
     return c.json(results);
   });
 
-  app.on(["GET", "POST"], "/:command{[^/]+}/*", (c) => {
+  app.on(["GET", "POST"], "/:command{[^/]+}/*", async (c) => {
     const authErr = checkAuth(c, redisToken);
     if (authErr) return authErr;
 
@@ -120,18 +153,20 @@ export function redisRoute({ store, logger, redisToken }: RedisDeps): Hono {
       .filter((s) => s.length > 0);
 
     const encoding = getEncoding(c);
+    await ensureScripting([[command, ...pathArgs]], logger);
     const result = executeCommand(store, [command, ...pathArgs], encoding);
 
     logger.debug("redis url command", { cmd: command, args: pathArgs.length });
     return c.json(result);
   });
 
-  app.on(["GET", "POST"], "/:command{[^/]+}", (c) => {
+  app.on(["GET", "POST"], "/:command{[^/]+}", async (c) => {
     const authErr = checkAuth(c, redisToken);
     if (authErr) return authErr;
 
     const command = c.req.param("command")!;
     const encoding = getEncoding(c);
+    await ensureScripting([[command]], logger);
     const result = executeCommand(store, [command], encoding);
 
     logger.debug("redis url command", { cmd: command, args: 0 });

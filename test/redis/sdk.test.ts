@@ -210,4 +210,83 @@ describe("@upstash/redis SDK integration", () => {
       expect(result).toBe("PONG");
     }),
   );
+
+  test(
+    "eval releases a lock with a compare-and-delete script",
+    withSdk(async (redis) => {
+      await redis.set("lock:sdk", "token-1");
+      const released = await redis.eval<string[], number>(
+        `if redis.call("get", KEYS[1]) == ARGV[1] then
+           return redis.call("del", KEYS[1])
+         else
+           return 0
+         end`,
+        ["lock:sdk"],
+        ["token-1"],
+      );
+      expect(released).toBe(1);
+      expect(await redis.get("lock:sdk")).toBeNull();
+    }),
+  );
+
+  test(
+    "eval leaves a lock held by a different token alone",
+    withSdk(async (redis) => {
+      await redis.set("lock:sdk", "token-1");
+      const released = await redis.eval<string[], number>(
+        `if redis.call("get", KEYS[1]) == ARGV[1] then
+           return redis.call("del", KEYS[1])
+         else
+           return 0
+         end`,
+        ["lock:sdk"],
+        ["token-2"],
+      );
+      expect(released).toBe(0);
+      expect(await redis.get<string>("lock:sdk")).toBe("token-1");
+    }),
+  );
+
+  test(
+    "eval returns keys and args",
+    withSdk(async (redis) => {
+      const result = await redis.eval<string[], string[]>(
+        "return {KEYS[1], ARGV[1]}",
+        ["k1"],
+        ["a1"],
+      );
+      expect(result).toEqual(["k1", "a1"]);
+    }),
+  );
+
+  test(
+    "scriptLoad then evalsha",
+    withSdk(async (redis) => {
+      const sha = await redis.scriptLoad("return ARGV[1]");
+      expect(sha).toMatch(/^[0-9a-f]{40}$/);
+      expect(await redis.evalsha<string[], string>(sha, [], ["payload"])).toBe("payload");
+      expect(await redis.scriptExists(sha)).toEqual([1]);
+    }),
+  );
+
+  test(
+    "scriptFlush clears loaded scripts",
+    withSdk(async (redis) => {
+      const sha = await redis.scriptLoad("return 1");
+      await redis.scriptFlush({ sync: true });
+      expect(await redis.scriptExists(sha)).toEqual([0]);
+    }),
+  );
+
+  test(
+    "a failing script surfaces as a rejected promise",
+    withSdk(async (redis) => {
+      // Assert the message, not merely that something was thrown.
+      await expect(redis.eval("return redis.call('NOPE')", [], [])).rejects.toThrow(
+        /unknown command 'NOPE'/,
+      );
+      await expect(redis.evalsha("a".repeat(40), [], [])).rejects.toThrow(/NOSCRIPT/);
+      expect(await redis.ping()).toBe("PONG");
+    }),
+  );
 });

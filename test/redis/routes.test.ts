@@ -251,3 +251,94 @@ describe("QStash routes still work", () => {
     expect(json.messageId).toMatch(/^msg_/);
   });
 });
+
+describe("scripting over HTTP", () => {
+  const RELEASE_LOCK = `if redis.call("get", KEYS[1]) == ARGV[1] then
+  return redis.call("del", KEYS[1])
+else
+  return 0
+end`;
+
+  test("EVAL releases a lock end to end", async () => {
+    const { app } = fresh();
+    await app.fetch(req("http://downstash/", { body: ["SET", "lock:t", "tok"] }));
+
+    const res = await app.fetch(
+      req("http://downstash/", { body: ["EVAL", RELEASE_LOCK, "1", "lock:t", "tok"] }),
+    );
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ result: 1 });
+
+    const after = await app.fetch(req("http://downstash/", { body: ["GET", "lock:t"] }));
+    expect(await after.json()).toEqual({ result: null });
+  });
+
+  test("EVAL numkeys is accepted as a JSON number", async () => {
+    const { app } = fresh();
+    const res = await app.fetch(
+      req("http://downstash/", { body: ["EVAL", "return {KEYS[1], ARGV[1]}", 1, "k", "a"] }),
+    );
+    expect(await res.json()).toEqual({ result: ["k", "a"] });
+  });
+
+  test("a script error is returned as an error body, not a crash", async () => {
+    const { app } = fresh();
+    const res = await app.fetch(
+      req("http://downstash/", { body: ["EVAL", "return redis.call('NOPE')", "0"] }),
+    );
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as { error: string };
+    expect(json.error).toContain("unknown command");
+
+    const after = await app.fetch(req("http://downstash/", { body: ["PING"] }));
+    expect(await after.json()).toEqual({ result: "PONG" });
+  });
+
+  test("SCRIPT LOAD then EVALSHA over HTTP", async () => {
+    const { app } = fresh();
+    const loaded = await app.fetch(
+      req("http://downstash/", { body: ["SCRIPT", "LOAD", "return ARGV[1]"] }),
+    );
+    const { result: sha } = (await loaded.json()) as { result: string };
+    expect(sha).toMatch(/^[0-9a-f]{40}$/);
+
+    const res = await app.fetch(req("http://downstash/", { body: ["EVALSHA", sha, "0", "hello"] }));
+    expect(await res.json()).toEqual({ result: "hello" });
+  });
+
+  test("EVALSHA on an unknown sha reports NOSCRIPT", async () => {
+    const { app } = fresh();
+    const res = await app.fetch(
+      req("http://downstash/", { body: ["EVALSHA", "a".repeat(40), "0"] }),
+    );
+    expect(await res.json()).toEqual({
+      error: "NOSCRIPT No matching script. Please use EVAL.",
+    });
+  });
+
+  test("EVAL works inside a pipeline", async () => {
+    const { app } = fresh();
+    const res = await app.fetch(
+      req("http://downstash/pipeline", {
+        body: [
+          ["SET", "lock:p", "tok"],
+          ["EVAL", RELEASE_LOCK, "1", "lock:p", "tok"],
+          ["GET", "lock:p"],
+        ],
+      }),
+    );
+    expect(await res.json()).toEqual([{ result: "OK" }, { result: 1 }, { result: null }]);
+  });
+
+  test("EVAL bulk strings honour base64 encoding", async () => {
+    const { app } = fresh();
+    const res = await app.fetch(
+      req("http://downstash/", {
+        body: ["EVAL", "return 'hello'", "0"],
+        headers: { "upstash-encoding": "base64" },
+      }),
+    );
+    const json = (await res.json()) as { result: string };
+    expect(atob(json.result)).toBe("hello");
+  });
+});

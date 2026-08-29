@@ -1,3 +1,4 @@
+import { checkScriptSyntax, runScript } from "./lua.ts";
 import type { RedisStore, SetOptions, ZAddOptions, ZRangeByScoreOptions } from "./store.ts";
 
 export type RedisResult = { result: unknown } | { error: string };
@@ -675,8 +676,112 @@ function executeRaw(
       return { result: [String(next), items] };
     }
 
+    // Scripting commands
+    case "EVAL": {
+      const err = minArgs(a, 2, "eval");
+      if (err) return { error: err };
+      const parsed = parseScriptArgs(a.slice(1));
+      if ("error" in parsed) return parsed;
+      // Redis caches on a successful compile, not a successful run, so a script
+      // that does not parse must not become EVALSHA-able.
+      const compileError = checkScriptSyntax(a[0]!);
+      if (compileError) return { error: compileError };
+      store.scriptLoad(a[0]!);
+      return evalScript(store, a[0]!, parsed);
+    }
+    case "EVALSHA": {
+      const err = minArgs(a, 2, "evalsha");
+      if (err) return { error: err };
+      // Redis validates numkeys before looking the script up, so an invalid
+      // numkeys reports as such even when the sha is also unknown.
+      const parsed = parseScriptArgs(a.slice(1));
+      if ("error" in parsed) return parsed;
+      const body = store.scriptGet(a[0]!);
+      if (body === null) return { error: "NOSCRIPT No matching script. Please use EVAL." };
+      return evalScript(store, body, parsed);
+    }
+    case "SCRIPT": {
+      const err = minArgs(a, 1, "script");
+      if (err) return { error: err };
+      return scriptSubcommand(store, a);
+    }
+
     default:
       return { error: `ERR unknown command '${cmd}'` };
+  }
+}
+
+interface ScriptArgs {
+  keys: string[];
+  argv: string[];
+}
+
+/**
+ * Splits the trailing `numkeys key... arg...` portion of EVAL/EVALSHA. The first
+ * `numkeys` elements become KEYS and the remainder ARGV; both are 1-indexed in Lua.
+ */
+function parseScriptArgs(rest: string[]): ScriptArgs | { error: string } {
+  const numkeys = toStrictInt(rest[0]!);
+  if (numkeys === null || numkeys < 0) {
+    return { error: "ERR value is not an integer or out of range" };
+  }
+  if (numkeys > rest.length - 1) {
+    return { error: "ERR Number of keys can't be greater than number of args" };
+  }
+  return { keys: rest.slice(1, 1 + numkeys), argv: rest.slice(1 + numkeys) };
+}
+
+/**
+ * Stricter than {@link toInt}, which accepts "1.5" and "1abc" via parseInt.
+ * Mirrors Redis's string2ll: an optional leading minus, then digits, with no
+ * leading zeros, no leading plus, no "-0" and no surrounding space.
+ */
+function toStrictInt(s: string): number | null {
+  if (!/^(0|-?[1-9]\d*)$/.test(s)) return null;
+  const n = Number(s);
+  return Number.isSafeInteger(n) ? n : null;
+}
+
+function evalScript(store: RedisStore, body: string, args: ScriptArgs): RedisResult {
+  return runScript({
+    body,
+    keys: args.keys,
+    argv: args.argv,
+    // Nested commands are never base64-encoded: encoding is applied once, to the
+    // script's own reply, by executeCommand.
+    dispatch: (commandArgs) => executeCommand(store, commandArgs, null),
+  });
+}
+
+function scriptSubcommand(store: RedisStore, a: string[]): RedisResult {
+  const sub = a[0]!.toUpperCase();
+  switch (sub) {
+    case "LOAD": {
+      if (a.length !== 2) {
+        return { error: "ERR wrong number of arguments for 'script|load' command" };
+      }
+      // Redis compiles the script before caching it, so a syntax error is
+      // reported here rather than on the first EVALSHA.
+      const compileError = checkScriptSyntax(a[1]!);
+      if (compileError) return { error: compileError };
+      return { result: store.scriptLoad(a[1]!) };
+    }
+    case "EXISTS": {
+      if (a.length < 2) {
+        return { error: "ERR wrong number of arguments for 'script|exists' command" };
+      }
+      return { result: store.scriptExists(a.slice(1)) };
+    }
+    case "FLUSH": {
+      if (a.length > 2 || (a.length === 2 && !["SYNC", "ASYNC"].includes(a[1]!.toUpperCase()))) {
+        return { error: "ERR SCRIPT FLUSH only support SYNC|ASYNC option" };
+      }
+      store.scriptFlush();
+      return { result: "OK" };
+    }
+    default:
+      // Redis echoes the subcommand with the casing the client used.
+      return { error: `ERR unknown subcommand '${a[0]}'. Try SCRIPT HELP.` };
   }
 }
 

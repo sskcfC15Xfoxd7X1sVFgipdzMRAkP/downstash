@@ -2,6 +2,7 @@
 import { type ConfigOverrides, type LogLevel, resolveConfig } from "./config.ts";
 import { openDb } from "./db.ts";
 import { createLogger } from "./logger.ts";
+import { initLuaSandbox, setScriptTimeout } from "./redis/lua.ts";
 import { createRedisStore } from "./redis/store.ts";
 import { createServer } from "./server.ts";
 import { createWorker } from "./worker/loop.ts";
@@ -20,6 +21,7 @@ const VALUE_FLAGS = new Set([
   "next-signing-key",
   "log-level",
   "redis-token",
+  "script-timeout-ms",
 ]);
 
 function parseArgs(argv: string[]): ParsedArgs {
@@ -84,6 +86,9 @@ function parseArgs(argv: string[]): ParsedArgs {
       case "redis-token":
         overrides.redisToken = requireValue(name, value);
         break;
+      case "script-timeout-ms":
+        overrides.scriptTimeoutMs = requireInt(name, value);
+        break;
       case "quiet":
         quiet = true;
         break;
@@ -138,6 +143,7 @@ flags:
   --current-signing-key <s>        override current key (env: DOWNSTASH_CURRENT_SIGNING_KEY)
   --next-signing-key <s>           override next key (env: DOWNSTASH_NEXT_SIGNING_KEY)
   --redis-token <s>                Redis auth token (env: DOWNSTASH_REDIS_TOKEN, default "dev")
+  --script-timeout-ms <n>          EVAL time budget (env: DOWNSTASH_SCRIPT_TIMEOUT_MS, default 5000)
   --log-level <debug|info|warn|error>   log verbosity (env: DOWNSTASH_LOG_LEVEL)
   --quiet                          shorthand for --log-level=warn
 `);
@@ -177,6 +183,14 @@ async function main(): Promise<void> {
     logger,
     currentSigningKey: config.currentSigningKey,
     tickMs: config.tickMs,
+  });
+
+  setScriptTimeout(config.scriptTimeoutMs);
+  // Warm the Lua engine before accepting traffic so the first EVAL is not slowed
+  // by WebAssembly startup. Requests boot it on demand too, so a failure here is
+  // logged rather than fatal.
+  await initLuaSandbox().catch((error) => {
+    logger.warn("lua scripting unavailable", { error: String(error) });
   });
 
   const server = Bun.serve({

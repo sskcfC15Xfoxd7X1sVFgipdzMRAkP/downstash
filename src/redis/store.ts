@@ -1,4 +1,5 @@
 import { globToRegex } from "./glob.ts";
+import { createScriptCache } from "./scripts.ts";
 
 export type RedisType = "string" | "list" | "set" | "zset" | "hash";
 
@@ -140,12 +141,22 @@ export interface RedisStore {
   ping(message?: string): string;
   echo(message: string): string;
   time(): [string, string];
+
+  /**
+   * Script cache backing EVAL/EVALSHA/SCRIPT. Redis keeps this separate from the
+   * keyspace, so FLUSHDB and FLUSHALL leave it alone — only SCRIPT FLUSH clears it.
+   */
+  scriptLoad(body: string): string;
+  scriptGet(sha: string): string | null;
+  scriptExists(shas: string[]): number[];
+  scriptFlush(): void;
 }
 
 const WRONGTYPE = "WRONGTYPE Operation against a key holding the wrong kind of value";
 
 export function createRedisStore(): RedisStore {
   const data = new Map<string, RedisEntry>();
+  const scripts = createScriptCache();
 
   function now(): number {
     return Date.now();
@@ -1263,6 +1274,23 @@ export function createRedisStore(): RedisStore {
       const seconds = Math.floor(ms / 1000);
       const micros = (ms % 1000) * 1000;
       return [String(seconds), String(micros)];
+    },
+
+    // Scripting
+    scriptLoad(body) {
+      return scripts.load(body);
+    },
+
+    scriptGet(sha) {
+      return scripts.get(sha);
+    },
+
+    scriptExists(shas) {
+      return scripts.exists(shas);
+    },
+
+    scriptFlush() {
+      scripts.clear();
     },
   };
 

@@ -181,6 +181,7 @@ curl -X POST -H 'Authorization: Bearer dev' \
 | Lists | LPUSH, RPUSH, LPOP, RPOP, LRANGE, LLEN, LINDEX, LSET, LINSERT, LREM, LTRIM |
 | Sets | SADD, SREM, SMEMBERS, SISMEMBER, SCARD, SPOP, SRANDMEMBER, SUNION, SINTER, SDIFF, SUNIONSTORE, SINTERSTORE, SDIFFSTORE, SSCAN |
 | Sorted Sets | ZADD, ZREM, ZSCORE, ZRANK, ZREVRANK, ZRANGE, ZRANGEBYSCORE, ZREVRANGE, ZREVRANGEBYSCORE, ZCARD, ZCOUNT, ZINCRBY, ZPOPMIN, ZPOPMAX, ZUNIONSTORE, ZINTERSTORE, ZSCAN |
+| Scripting | EVAL, EVALSHA, SCRIPT LOAD, SCRIPT EXISTS, SCRIPT FLUSH |
 | Utility | PING, ECHO, TIME |
 
 | API Endpoint | Description |
@@ -190,6 +191,56 @@ curl -X POST -H 'Authorization: Bearer dev' \
 | `POST /multi-exec` | Atomic transaction (same format as pipeline) |
 | `GET\|POST /:command/:args...` | URL-path style — e.g. `/get/mykey` |
 | `Upstash-Encoding: base64` | Base64-encodes all string values in responses |
+
+### Lua scripting
+
+`EVAL` and `EVALSHA` run against a real Lua 5.4 interpreter (via `wasmoon`), not a pattern
+matcher, so arbitrary scripts behave as they do on Redis. `KEYS` and `ARGV` are 1-indexed,
+`redis.call` and `redis.pcall` dispatch into the same command implementations the REST API
+uses, and Redis's type-conversion rules are followed in both directions — including
+`nil` → `false` on the way into Lua, and integer truncation toward zero plus the
+stop-at-the-first-`nil` array rule on the way out.
+
+```bash
+curl -H 'Authorization: Bearer dev' -H 'Content-Type: application/json' -X POST http://localhost:8080/ \
+  -d '["EVAL","if redis.call(\"get\", KEYS[1]) == ARGV[1] then return redis.call(\"del\", KEYS[1]) else return 0 end","1","lock:job","my-token"]'
+# {"result":1}
+```
+
+The sandbox mirrors Redis's: `io`, `package`, `os` (beyond `time` and `clock`), `print`,
+`debug`, `dofile` and `loadfile` are removed, creating a global raises an error, and the
+standard libraries are read-only. Each script also runs with its own fresh environment, so
+one script can never leave state behind for the next.
+`redis.error_reply`, `redis.status_reply`, `redis.sha1hex`, `redis.log` and
+`redis.replicate_commands` are available, and the table is aliased as `server`.
+Scripts run to completion without yielding, so no other command interleaves mid-script; a
+runaway script is aborted after `--script-timeout-ms` (default 5000) rather than wedging the
+server.
+
+The timeout is a VM-instruction hook, so — exactly as in real Redis — it cannot interrupt a
+single long-running C call. A catastrophic pattern such as
+`string.find(string.rep("a", 100000), "(a*)*b")` runs to completion and blocks the server
+while it does, regardless of `--script-timeout-ms`. Redis has the same exposure, which is
+why even `SCRIPT KILL` cannot stop one.
+
+`__gc` finalizers are refused for the same reason: they run during collection, where Lua
+disables hooks, so a looping one could not be stopped.
+
+Two consequences of sealing the sandbox are visible to scripts: `getmetatable("")` returns
+`false`, and iterating a standard library with `pairs` yields nothing, because each library is
+reached through an empty proxy. Replies nested deeper than 64 levels report
+`ERR reply is too deeply nested` rather than being truncated. `inf` and `nan` convert to `0`,
+where Redis's C cast is undefined. RESP3 typed reply tables (`double`, `map`, `set`,
+`big_number`, `verbatim_string`) are not recognised and fall through to the array rule.
+
+Not implemented: `FUNCTION`/`FCALL`, `EVAL_RO`/`EVALSHA_RO`, script replication, `SCRIPT KILL`,
+and the `cjson`/`cmsgpack`/`bit`/`struct` libraries. `load`/`loadstring` are removed: a chunk
+they compile would run against the real globals table rather than the script's own environment.
+Values are stored as JS strings rather than byte strings, so Lua strings are decoded as UTF-8
+when they cross back. Text is unaffected — `#redis.call("get", k)` reports the UTF-8 byte
+length exactly as Redis does — but bytes that are not valid UTF-8 become U+FFFD. A script that
+builds binary with `string.char` and stores it, or slices a multi-byte value mid-character,
+will not round-trip byte-for-byte. `redis.sha1hex` is exempt: it digests the raw bytes.
 
 ## Inspecting state
 
@@ -224,6 +275,7 @@ flags:
   --current-signing-key <s>      override current key               (env: DOWNSTASH_CURRENT_SIGNING_KEY)
   --next-signing-key <s>         override next key                  (env: DOWNSTASH_NEXT_SIGNING_KEY)
   --redis-token <s>              Redis auth token                   (env: DOWNSTASH_REDIS_TOKEN,     default "dev")
+  --script-timeout-ms <n>        EVAL time budget                   (env: DOWNSTASH_SCRIPT_TIMEOUT_MS, default 5000)
   --log-level <level>            debug | info | warn | error       (env: DOWNSTASH_LOG_LEVEL)
   --quiet                        shorthand for --log-level=warn
 ```
